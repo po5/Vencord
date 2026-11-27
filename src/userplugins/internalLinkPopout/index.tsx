@@ -346,6 +346,12 @@ function onClick(e: MouseEvent) {
     void openPopout(target);
 }
 
+function onMouseDown(e: MouseEvent) {
+    if (e.button !== 1 || e.shiftKey || e.altKey || !settings.store.middleClick) return;
+    const id = (e.target as Element | null)?.closest?.('[data-list-item-id^="guildsnav___"]')?.getAttribute("data-list-item-id");
+    if (id && /^guildsnav___\d+$/.test(id)) e.preventDefault();
+}
+
 export default definePlugin({
     name: "InternalLinkPopout",
     description: "Open channels, servers and DMs in a popout window when middle clicking or Ctrl clicking internal links",
@@ -490,11 +496,13 @@ export default definePlugin({
         void Native.setEnabled(true);
         document.addEventListener("auxclick", onClick, true);
         document.addEventListener("click", onClick, true);
+        document.addEventListener("mousedown", onMouseDown, true);
     },
 
     stop() {
         void Native.setEnabled(false);
         document.removeEventListener("auxclick", onClick, true);
         document.removeEventListener("click", onClick, true);
+        document.removeEventListener("mousedown", onMouseDown, true);
     }
 });
