@@ -9,7 +9,7 @@ import { getIntlMessageFromHash } from "@utils/discord";
 import { makeLazy } from "@utils/lazy";
 import { canonicalizeMatch } from "@utils/patches";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
+import { DefaultExtractAndLoadChunksRegex, extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
@@ -37,6 +37,56 @@ const WindowContext = mapMangledModuleLazy(["windowDispatch", "getLastFocusedWin
     Context: filters.byProps("Provider", "Consumer")
 }, true);
 const AppContexts = findByPropsLazy("APP", "POPOUT");
+const GlobalKeybinds = mapMangledModuleLazy(["getBindsFor(...): No bind for", "prefillCurrentChannel:"], {
+    bindings: filters.byProps("QUICKSWITCHER_SHOW", "FOCUS_SEARCH", "TOGGLE_HOTKEYS")
+}, true);
+
+interface GlobalKeybind {
+    binds: string[];
+    comboKeysBindGlobal?: boolean;
+    action?: (event: KeyboardEvent, combo: string) => unknown;
+}
+
+interface PopoutShell {
+    _combokeys?: { eventHandler: (event: KeyboardEvent) => void; };
+}
+
+function useGlobalShortcuts(windowKey: string, shell: React.RefObject<PopoutShell | null>) {
+    React.useEffect(() => {
+        const doc = PopoutWindowStore.getWindow(windowKey)?.document;
+        if (!doc) return;
+        const handleKey = (event: KeyboardEvent) => {
+            if (event.defaultPrevented || !(event.ctrlKey || event.metaKey || event.altKey)) return;
+            shell.current?._combokeys?.eventHandler(event);
+            if (event.defaultPrevented) event.stopImmediatePropagation();
+        };
+        doc.addEventListener("keydown", handleKey, true);
+        return () => doc.removeEventListener("keydown", handleKey, true);
+    }, [windowKey, shell]);
+}
+
+function getPopoutKeybinds(windowKey: string) {
+    const headerActions: Record<string, string[]> = {
+        TOGGLE_CHANNEL_PINS: ["mp1N/2"],
+        TOGGLE_USERS: ["gxChDx", "Axvx8c", "niD64e", "+FAsHq", "YneDgF"]
+    };
+    return Object.entries(GlobalKeybinds.bindings as Record<string, GlobalKeybind>)
+        .filter(([, binding]) => binding.comboKeysBindGlobal && binding.action)
+        .map(([name, binding]) => {
+            const labels = headerActions[name];
+            if (!labels) return binding;
+            return {
+                ...binding,
+                action: () => {
+                    const doc = PopoutWindowStore.getWindow(windowKey)?.document;
+                    const button = Array.from(doc?.querySelectorAll<HTMLElement>('section [role="button"][aria-label]') ?? [])
+                        .find(e => labels.some(hash => e.getAttribute("aria-label") === getIntlMessageFromHash(hash)));
+                    if (button?.getAttribute("aria-disabled") !== "true") button?.click();
+                    return false;
+                }
+            };
+        });
+}
 const SearchMessageStore = findByPropsLazy("hasSearchState", "getIsInitialFetchComplete");
 const Sections = findByPropsLazy("SEARCH", "MEMBERS", "NONE");
 const searchIds = new Map<string, string>();
@@ -68,8 +118,14 @@ function PopoutCloseButton() {
     return <HeaderBar.Icon icon={Icons.XSmallIcon} tooltip={getIntlMessageFromHash("cpT0Cq")} onClick={() => PopoutActions.close(windowKey)} />;
 }
 
-const loadPopoutChunks = extractAndLoadChunksLazy(['name:"PopoutWindowChannelCall"']);
-const loadGuildSidebarChunks = extractAndLoadChunksLazy(['name:"GuildSidebar"']);
+function loadComponentChunksLazy(name: string) {
+    const marker = `name:"${name}"`;
+    return extractAndLoadChunksLazy([marker], new RegExp(`${DefaultExtractAndLoadChunksRegex.source}(?=[\\s\\S]{0,80}?webpackId:\\d+,${marker})`));
+}
+
+const loadPopoutChunks = loadComponentChunksLazy("PopoutWindowChannelCall");
+const loadGuildSidebarChunks = loadComponentChunksLazy("GuildSidebar");
+const loadChannelChunks = loadComponentChunksLazy("Channel");
 
 const STYLE_ID = "vencord-internal-link-popout";
 const DRAG_CSS = `
@@ -220,6 +276,8 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
     usePopoutStyle(windowKey);
     useStyledWindow(windowKey);
     useSearchShortcut(windowKey);
+    const shellRef = React.useRef<PopoutShell | null>(null);
+    useGlobalShortcuts(windowKey, shellRef);
     const [channelId, setChannelId] = React.useState(target.channelId);
     const PopoutContext = getPopoutContext();
     const { channel, title } = useStateFromStores([ChannelStore, GuildStore, UserStore], () => {
@@ -233,6 +291,7 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
     }, [channelId]);
 
     const Shell = PopoutWindow.$$vencordGetWrappedComponent();
+    const keybinds = React.useMemo(() => getPopoutKeybinds(windowKey), [windowKey]);
 
     const content = (
         <div
@@ -267,7 +326,7 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
     );
 
     return Shell
-        ? <Shell windowKey={windowKey} title={title} channelId={channelId} withTitleBar={false}>{content}</Shell>
+        ? <Shell ref={shellRef} windowKey={windowKey} title={title} channelId={channelId} keybinds={keybinds} withTitleBar={false}>{content}</Shell>
         : content;
 }
 
@@ -302,6 +361,7 @@ async function openPopout(target: PopoutTarget) {
     try {
         await Promise.all([
             loadPopoutChunks(),
+            loadChannelChunks(),
             target.withSidebar ? loadGuildSidebarChunks() : undefined
         ]);
         const channelViewId = findModuleId("providedChannel:", "hideThreadCallUI");
@@ -309,6 +369,7 @@ async function openPopout(target: PopoutTarget) {
         wreq(channelViewId);
     } catch (e) {
         console.error("[InternalLinkPopout] Failed to load popout modules", e);
+        return;
     }
 
     PopoutActions.open(key, windowKey => (
