@@ -9,7 +9,7 @@ import { getIntlMessageFromHash } from "@utils/discord";
 import { makeLazy } from "@utils/lazy";
 import { canonicalizeMatch } from "@utils/patches";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { extractAndLoadChunksLazy, findByPropsLazy, findComponentByCodeLazy, findModuleId, findStoreLazy, wreq } from "@webpack";
+import { extractAndLoadChunksLazy, findByPropsLazy, findComponentByCodeLazy, findModuleId, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
@@ -30,7 +30,6 @@ const settings = definePluginSettings({
 const PopoutWindow = findComponentByCodeLazy("Missing guestWindow reference");
 const ChannelView = findComponentByCodeLazy("providedChannel:", "hideThreadCallUI");
 const GuildSidebar = findComponentByCodeLazy("favorite-guild-header-context");
-const ChannelSectionStore = findStoreLazy("ChannelSectionStore");
 const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
 const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
 const Icons = findByPropsLazy("XSmallIcon");
@@ -38,6 +37,12 @@ const SearchMessageStore = findByPropsLazy("hasSearchState", "getIsInitialFetchC
 const Sections = findByPropsLazy("SEARCH", "MEMBERS", "NONE");
 const searchIds = new Map<string, string>();
 const searchCallbacks = new WeakMap<Function, Function>();
+const memberLists = new Map<string, boolean>();
+const memberListListeners = new Set<() => void>();
+const subscribeMemberList = (listener: () => void) => {
+    memberListListeners.add(listener);
+    return () => { memberListListeners.delete(listener); };
+};
 const getPopoutContext = makeLazy(() => React.createContext<string | null>(null));
 
 interface SearchContext {
@@ -127,14 +132,56 @@ function ServerSidebar({ guildId, channelId }: { guildId: string; channelId: str
 }
 
 function usePopoutStyle(windowKey: string) {
-    React.useEffect(() => {
+    React.useLayoutEffect(() => {
         const doc = PopoutWindowStore?.getWindow(windowKey)?.document;
-        if (!doc || doc.getElementById(STYLE_ID)) return;
+        if (!doc) return;
+        if (doc.getElementById(STYLE_ID)) return;
 
         const style = doc.createElement("style");
         style.id = STYLE_ID;
         style.textContent = DRAG_CSS;
         doc.head.appendChild(style);
+    }, [windowKey]);
+}
+
+function useStyledWindow(windowKey: string) {
+    React.useEffect(() => {
+        const win = PopoutWindowStore.getWindow(windowKey);
+        if (!win) return;
+        let cancelled = false;
+        const settled = new WeakSet<HTMLLinkElement>();
+        const pendingLoads = new Set<() => void>();
+        const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+        const pendingStyles = () => Array.from(win.document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'))
+            .filter(link => !link.disabled && !link.sheet && !settled.has(link));
+        async function showWhenStyled() {
+            do {
+                await Promise.all(pendingStyles().map(link => new Promise<void>(resolve => {
+                    const done = () => {
+                        settled.add(link);
+                        link.removeEventListener("load", done);
+                        link.removeEventListener("error", done);
+                        pendingLoads.delete(done);
+                        resolve();
+                    };
+                    pendingLoads.add(done);
+                    link.addEventListener("load", done);
+                    link.addEventListener("error", done);
+                    if (link.sheet) done();
+                })));
+                if (cancelled || win!.closed) return;
+                await nextTask();
+                win!.document.documentElement.getBoundingClientRect();
+                await win!.document.fonts.ready;
+                await nextTask();
+            } while (pendingStyles().length);
+            if (!cancelled && !win!.closed) await Native.showPopout(windowKey);
+        }
+        void showWhenStyled();
+        return () => {
+            cancelled = true;
+            for (const done of pendingLoads) done();
+        };
     }, [windowKey]);
 }
 
@@ -154,12 +201,14 @@ function useSearchShortcut(windowKey: string) {
         return () => {
             doc.removeEventListener("keydown", onKeyDown, true);
             searchIds.delete(windowKey);
+            memberLists.delete(windowKey);
         };
     }, [windowKey]);
 }
 
 function PopoutContent({ windowKey, target }: { windowKey: string; target: PopoutTarget; }) {
     usePopoutStyle(windowKey);
+    useStyledWindow(windowKey);
     useSearchShortcut(windowKey);
     const [channelId, setChannelId] = React.useState(target.channelId);
     const PopoutContext = getPopoutContext();
@@ -199,7 +248,7 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
             )}
             <div data-vencord-channel-view style={{ position: "relative", display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
                 <PopoutContext.Provider value={windowKey}>
-                    <ChannelView providedChannel={channel} vencordPopoutWindowKey={windowKey} />
+                    <ChannelView providedChannel={channel} />
                 </PopoutContext.Provider>
             </div>
         </div>
@@ -250,9 +299,6 @@ async function openPopout(target: PopoutTarget) {
         console.error("[InternalLinkPopout] Failed to load popout modules", e);
     }
 
-    if (!PopoutWindowStore.getWindowOpen(key) && ChannelSectionStore.getState().isMembersOpen)
-        ChannelSectionActions.toggleMembersSection();
-
     PopoutActions.open(key, windowKey => (
         <PopoutContent windowKey={windowKey} target={target} />
     ), {
@@ -300,14 +346,17 @@ export default definePlugin({
             match: /(providedChannel:(\i)[\s\S]{0,250}?=>)(\i\.\i\.getChannelId\(\))/,
             replace: "$1($2?.id??$3)"
         }, {
-            match: /providedChannel:(\i)\}/,
-            replace: "providedChannel:$1,vencordPopoutWindowKey}"
-        }, {
             match: /(\{section:\i,channelSidebarState:\i\}=\(0,\i\.cf\)\()\[(\i\.\i)\]/,
             replace: "$1$self.getSearchStores($2)"
         }, {
-            match: /section:(\i\.\i\.getSection\(\i,\i\?\.isDM\(\)\))/,
-            replace: "section:$self.getSearchSection(vencordPopoutWindowKey,$1)"
+            match: /(\{section:\i,channelSidebarState:\i\}=)(\(0,\i\.cf\)\([\s\S]{0,450}?\}\),\[\i,\i\]\))/,
+            replace: "$1$self.usePopoutSection($2)"
+        }, {
+            match: /(\i)=(\i===\i\.\i\.MEMBERS);return(?=[\s\S]{0,500}?MEMBER_LIST_TOGGLED)/,
+            replace: "[$1,vencordToggleMembers]=$self.useMemberList($2);return"
+        }, {
+            match: /(MEMBER_LIST_TOGGLED[\s\S]{0,200}?)\i\.\i\.toggleMembersSection\(\)/,
+            replace: "$1vencordToggleMembers()"
         }]
     }, {
         find: "disableDoubleClick:",
@@ -383,6 +432,24 @@ export default definePlugin({
         const id = searchIds.get(windowKey);
         if (id && SearchMessageStore.hasSearchState(id)) return Sections.SEARCH;
         return section === Sections.SEARCH ? Sections.NONE : section;
+    },
+
+    useMemberList(selected: boolean) {
+        const windowKey = React.useContext(getPopoutContext());
+        const open = React.useSyncExternalStore(subscribeMemberList, () => windowKey ? memberLists.get(windowKey) ?? false : false);
+        return [windowKey ? open : selected, () => {
+            if (!windowKey) return ChannelSectionActions.toggleMembersSection();
+            memberLists.set(windowKey, !memberLists.get(windowKey));
+            for (const listener of memberListListeners) listener();
+        }] as const;
+    },
+
+    usePopoutSection<T extends { section: string; }>(state: T): T {
+        const windowKey = React.useContext(getPopoutContext());
+        const [open] = this.useMemberList(false);
+        if (!windowKey) return state;
+        const section = open ? Sections.MEMBERS : state.section === Sections.MEMBERS ? Sections.NONE : state.section;
+        return { ...state, section: this.getSearchSection(windowKey, section) };
     },
 
     guardSearchCallback(callback: (...args: any[]) => any, context: SearchContext) {
