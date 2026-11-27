@@ -9,7 +9,7 @@ import { getIntlMessageFromHash } from "@utils/discord";
 import { makeLazy } from "@utils/lazy";
 import { canonicalizeMatch } from "@utils/patches";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { extractAndLoadChunksLazy, findByPropsLazy, findComponentByCodeLazy, findModuleId, wreq } from "@webpack";
+import { extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
@@ -33,6 +33,10 @@ const GuildSidebar = findComponentByCodeLazy("favorite-guild-header-context");
 const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
 const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
 const Icons = findByPropsLazy("XSmallIcon");
+const WindowContext = mapMangledModuleLazy(["windowDispatch", "getLastFocusedWindowId"], {
+    Context: filters.byProps("Provider", "Consumer")
+}, true);
+const AppContexts = findByPropsLazy("APP", "POPOUT");
 const SearchMessageStore = findByPropsLazy("hasSearchState", "getIsInitialFetchComplete");
 const Sections = findByPropsLazy("SEARCH", "MEMBERS", "NONE");
 const searchIds = new Map<string, string>();
@@ -50,6 +54,12 @@ interface SearchContext {
     guildId?: string;
     channelId?: string;
     vencordSearchId?: string;
+}
+
+function ChatWindowContext({ children }: { children: React.ReactNode; }) {
+    const context = React.useContext(WindowContext.Context) as { appContext: string; };
+    const value = React.useMemo(() => ({ ...context, appContext: AppContexts.APP }), [context]);
+    return <WindowContext.Context.Provider value={value}>{children}</WindowContext.Context.Provider>;
 }
 
 function PopoutCloseButton() {
@@ -248,7 +258,9 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
             )}
             <div data-vencord-channel-view style={{ position: "relative", display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
                 <PopoutContext.Provider value={windowKey}>
-                    <ChannelView providedChannel={channel} />
+                    <ChatWindowContext>
+                        <ChannelView providedChannel={channel} />
+                    </ChatWindowContext>
                 </PopoutContext.Provider>
             </div>
         </div>
