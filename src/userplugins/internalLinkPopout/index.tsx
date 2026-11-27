@@ -6,9 +6,10 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { getIntlMessageFromHash } from "@utils/discord";
+import { makeLazy } from "@utils/lazy";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { extractAndLoadChunksLazy, findComponentByCodeLazy, findModuleId, wreq } from "@webpack";
-import { GuildChannelStore, PopoutActions, PopoutWindowStore, React } from "@webpack/common";
+import { extractAndLoadChunksLazy, findByPropsLazy, findComponentByCodeLazy, findModuleId, findStoreLazy, wreq } from "@webpack";
+import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
 
@@ -26,8 +27,19 @@ const settings = definePluginSettings({
 });
 
 const PopoutWindow = findComponentByCodeLazy("Missing guestWindow reference");
-const ChannelView = findComponentByCodeLazy("channelViewSource", "closeChannelSidebar");
+const ChannelView = findComponentByCodeLazy("providedChannel:", "hideThreadCallUI");
 const GuildSidebar = findComponentByCodeLazy("favorite-guild-header-context");
+const ChannelSectionStore = findStoreLazy("ChannelSectionStore");
+const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
+const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
+const Icons = findByPropsLazy("XSmallIcon");
+const getPopoutContext = makeLazy(() => React.createContext<string | null>(null));
+
+function PopoutCloseButton() {
+    const windowKey = React.useContext(getPopoutContext());
+    if (!windowKey) return null;
+    return <HeaderBar.Icon icon={Icons.XSmallIcon} tooltip={getIntlMessageFromHash("cpT0Cq")} onClick={() => PopoutActions.close(windowKey)} />;
+}
 
 const loadPopoutChunks = extractAndLoadChunksLazy(['name:"PopoutWindowChannelCall"']);
 const loadGuildSidebarChunks = extractAndLoadChunksLazy(['name:"GuildSidebar"']);
@@ -117,16 +129,18 @@ function usePopoutStyle(windowKey: string) {
 function PopoutContent({ windowKey, target }: { windowKey: string; target: PopoutTarget; }) {
     usePopoutStyle(windowKey);
     const [channelId, setChannelId] = React.useState(target.channelId);
+    const PopoutContext = getPopoutContext();
+    const { channel, title } = useStateFromStores([ChannelStore, GuildStore, UserStore], () => {
+        const channel = ChannelStore.getChannel(channelId);
+        const guild = GuildStore.getGuild(channel?.guild_id);
+        const name = channel?.name || channel?.recipients.map(id => {
+            const user = UserStore.getUser(id);
+            return user?.globalName || user?.username;
+        }).filter(Boolean).join(", ") || "Discord";
+        return { channel, title: guild ? `#${name} | ${guild.name}` : name };
+    }, [channelId]);
 
     const Shell = PopoutWindow.$$vencordGetWrappedComponent();
-    function closeFromHeader(e: React.MouseEvent | React.KeyboardEvent) {
-        const button = (e.target as Element).closest('section:has(> [class*="upperContainer_"]) [class*="toolbar_"] [role="button"]');
-        if (button?.getAttribute("aria-label") !== getIntlMessageFromHash("cpT0Cq")) return false;
-        e.preventDefault();
-        e.stopPropagation();
-        PopoutActions.close(windowKey);
-        return true;
-    }
 
     const content = (
         <div
@@ -137,7 +151,6 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
                     onClick(e.nativeEvent);
                     return;
                 }
-                if (closeFromHeader(e)) return;
                 if (!target.withSidebar || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
                 const href = (e.target as Element).closest("a[href]")?.getAttribute("href");
                 const next = href && parseTarget(href);
@@ -146,22 +159,21 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
                 e.stopPropagation();
                 setChannelId(next.channelId);
             }}
-            onKeyDownCapture={e => {
-                if (e.key === "Enter" || e.key === " ") closeFromHeader(e);
-            }}
             style={{ display: "flex", width: "100%", height: "100%", overflow: "hidden" }}
         >
             {target.withSidebar && target.guildId && (
                 <ServerSidebar guildId={target.guildId} channelId={channelId} />
             )}
-            <div style={{ display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
-                <ChannelView channelId={channelId} baseChannelId={channelId} />
+            <div data-vencord-channel-view style={{ position: "relative", display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
+                <PopoutContext.Provider value={windowKey}>
+                    <ChannelView providedChannel={channel} />
+                </PopoutContext.Provider>
             </div>
         </div>
     );
 
     return Shell
-        ? <Shell windowKey={windowKey} withTitleBar={false}>{content}</Shell>
+        ? <Shell windowKey={windowKey} title={title} channelId={channelId} withTitleBar={false}>{content}</Shell>
         : content;
 }
 
@@ -198,12 +210,15 @@ async function openPopout(target: PopoutTarget) {
             loadPopoutChunks(),
             target.withSidebar ? loadGuildSidebarChunks() : undefined
         ]);
-        const channelViewId = findModuleId("channelViewSource", "closeChannelSidebar");
+        const channelViewId = findModuleId("providedChannel:", "hideThreadCallUI");
         if (channelViewId == null) return;
         wreq(channelViewId);
     } catch (e) {
         console.error("[InternalLinkPopout] Failed to load popout modules", e);
     }
+
+    if (!PopoutWindowStore.getWindowOpen(key) && ChannelSectionStore.getState().isMembersOpen)
+        ChannelSectionActions.toggleMembersSection();
 
     PopoutActions.open(key, windowKey => (
         <PopoutContent windowKey={windowKey} target={target} />
@@ -246,6 +261,23 @@ export default definePlugin({
     authors: [{ name: "eva", id: 0n }],
     enabledByDefault: true,
     settings,
+    patches: [{
+        find: "providedChannel:",
+        replacement: {
+            match: /(providedChannel:(\i)[\s\S]{0,250}?=>)(\i\.\i\.getChannelId\(\))/,
+            replace: "$1($2?.id??$3)"
+        }
+    }, {
+        find: "disableDoubleClick:",
+        replacement: {
+            match: /(toolbar:function\(\)\{[\s\S]{0,400}?children:\[[\s\S]{0,250}?:null)\]/,
+            replace: "$1,$self.renderCloseButton()]"
+        }
+    }],
+
+    renderCloseButton() {
+        return <PopoutCloseButton />;
+    },
 
     openLink(href: string) {
         const target = parseTarget(href);
