@@ -7,6 +7,7 @@
 import { definePluginSettings } from "@api/Settings";
 import { getIntlMessageFromHash } from "@utils/discord";
 import { makeLazy } from "@utils/lazy";
+import { canonicalizeMatch } from "@utils/patches";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { extractAndLoadChunksLazy, findByPropsLazy, findComponentByCodeLazy, findModuleId, findStoreLazy, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
@@ -33,7 +34,18 @@ const ChannelSectionStore = findStoreLazy("ChannelSectionStore");
 const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
 const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
 const Icons = findByPropsLazy("XSmallIcon");
+const SearchMessageStore = findByPropsLazy("hasSearchState", "getIsInitialFetchComplete");
+const Sections = findByPropsLazy("SEARCH", "MEMBERS", "NONE");
+const searchIds = new Map<string, string>();
+const searchCallbacks = new WeakMap<Function, Function>();
 const getPopoutContext = makeLazy(() => React.createContext<string | null>(null));
+
+interface SearchContext {
+    type: string;
+    guildId?: string;
+    channelId?: string;
+    vencordSearchId?: string;
+}
 
 function PopoutCloseButton() {
     const windowKey = React.useContext(getPopoutContext());
@@ -126,8 +138,29 @@ function usePopoutStyle(windowKey: string) {
     }, [windowKey]);
 }
 
+function useSearchShortcut(windowKey: string) {
+    React.useEffect(() => {
+        const doc = PopoutWindowStore.getWindow(windowKey)?.document;
+        if (!doc) return;
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f") return;
+            const input = doc.querySelector<HTMLElement>('section [role="combobox"][contenteditable="true"]');
+            if (!input) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            input.focus();
+        };
+        doc.addEventListener("keydown", onKeyDown, true);
+        return () => {
+            doc.removeEventListener("keydown", onKeyDown, true);
+            searchIds.delete(windowKey);
+        };
+    }, [windowKey]);
+}
+
 function PopoutContent({ windowKey, target }: { windowKey: string; target: PopoutTarget; }) {
     usePopoutStyle(windowKey);
+    useSearchShortcut(windowKey);
     const [channelId, setChannelId] = React.useState(target.channelId);
     const PopoutContext = getPopoutContext();
     const { channel, title } = useStateFromStores([ChannelStore, GuildStore, UserStore], () => {
@@ -166,7 +199,7 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
             )}
             <div data-vencord-channel-view style={{ position: "relative", display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
                 <PopoutContext.Provider value={windowKey}>
-                    <ChannelView providedChannel={channel} />
+                    <ChannelView providedChannel={channel} vencordPopoutWindowKey={windowKey} />
                 </PopoutContext.Provider>
             </div>
         </div>
@@ -263,17 +296,107 @@ export default definePlugin({
     settings,
     patches: [{
         find: "providedChannel:",
-        replacement: {
+        replacement: [{
             match: /(providedChannel:(\i)[\s\S]{0,250}?=>)(\i\.\i\.getChannelId\(\))/,
             replace: "$1($2?.id??$3)"
-        }
+        }, {
+            match: /providedChannel:(\i)\}/,
+            replace: "providedChannel:$1,vencordPopoutWindowKey}"
+        }, {
+            match: /(\{section:\i,channelSidebarState:\i\}=\(0,\i\.cf\)\()\[(\i\.\i)\]/,
+            replace: "$1$self.getSearchStores($2)"
+        }, {
+            match: /section:(\i\.\i\.getSection\(\i,\i\?\.isDM\(\)\))/,
+            replace: "section:$self.getSearchSection(vencordPopoutWindowKey,$1)"
+        }]
     }, {
         find: "disableDoubleClick:",
         replacement: {
             match: /(toolbar:function\(\)\{[\s\S]{0,400}?children:\[[\s\S]{0,250}?:null)\]/,
             replace: "$1,$self.renderCloseButton()]"
         }
+    }, {
+        find: /useSetting\(\);return\(0,\i\.bG\)\(\[[^\]]+\],[\s\S]{0,500}?\.isPrivate\(\)/,
+        replacement: {
+            match: /return(\(0,\i\.bG\)\([\s\S]+)(?=\}\}\)\})/,
+            replace: "return $self.useSearchContext($1)"
+        }
+    }, {
+        find: /function \i\(\i\)\{switch\(\i\.type\)\{case \i\.\i\.GUILD:return \i\.guildId/,
+        replacement: {
+            match: /(function \i\((\i)\)\{)(?=switch\(\2\.type\)\{case \i\.\i\.GUILD:return \2\.guildId)/,
+            replace: "$1if($2.vencordSearchId)return $2.vencordSearchId;"
+        }
+    }, {
+        find: '"searchToken"',
+        replacement: [{
+            match: /(\i\.\i\.setSelectedSearchContext\((\i)\)),\(\)=>\{(\i\.\i\.setSelectedSearchContext\(null\))\}/,
+            replace: "!$self.isPopoutSearchId($2)&&$1,()=>{if(!$self.isPopoutSearchId($2))$3}"
+        }, {
+            match: /(searchContext:(\i),isSearching:[\s\S]{0,14000}?)(\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.PERFORM_SEARCH,[\s\S]{0,1200}?\}\),\[[^\]]+\]\))/,
+            replace: (_match, prefix, context, effect) => prefix + effect.replace(
+                canonicalizeMatch(/((?:un)?subscribe\(\i\.jej\.(?:PERFORM_SEARCH|SET_SEARCH_QUERY|FOCUS_SEARCH),)(\i)(\))/g),
+                `$1$self.guardSearchCallback($2,${context})$3`
+            )
+        }]
+    }, {
+        find: /prevSearchRequestAnalyticsId:\i!==\i\.props\.searchRequestAnalyticsId/,
+        replacement: {
+            match: /(\(\)=>\{\i\.\i\.cleanUpSearchState\((\i)\)\},\[\2\]\);)(\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.SEARCH_RESULTS_CLOSE,[\s\S]{0,400}?\}\),\[[^\]]+\]\))/,
+            replace: (_match, prefix, context, effect) => prefix + effect.replace(
+                canonicalizeMatch(/((?:un)?subscribe\(\i\.jej\.SEARCH_RESULTS_CLOSE,)(\i)(\))/g),
+                `$1$self.guardSearchCallback($2,${context})$3`
+            )
+        }
+    }, {
+        find: /create\(\i\)\{let\{id:\i,searchType:\i,searchQuery:\i\}=\i;this.cancel\(\i\)/,
+        replacement: {
+            match: /(new \i\.\i\()(\i)(,\i,\i\))/,
+            replace: "$1$self.getSearchRequestId($2)$3"
+        }
     }],
+
+    getSearchRequestId(id: string) {
+        return this.isPopoutSearchId(id) ? id.slice(id.lastIndexOf(":") + 1) : id;
+    },
+
+    useSearchContext(context: SearchContext | null) {
+        const windowKey = React.useContext(getPopoutContext());
+        return React.useMemo(() => {
+            if (!context || !windowKey) return context;
+            const vencordSearchId = `${windowKey}:${context.guildId ?? context.channelId ?? context.type}`;
+            searchIds.set(windowKey, vencordSearchId);
+            return { ...context, vencordSearchId };
+        }, [context, windowKey]);
+    },
+
+    isPopoutSearchId(id: string) {
+        return id.startsWith("VENCORD_CHANNEL_POPOUT_");
+    },
+
+    getSearchStores(store: unknown) {
+        return [store, SearchMessageStore];
+    },
+
+    getSearchSection(windowKey: string | undefined, section: string) {
+        if (!windowKey) return section;
+        const id = searchIds.get(windowKey);
+        if (id && SearchMessageStore.hasSearchState(id)) return Sections.SEARCH;
+        return section === Sections.SEARCH ? Sections.NONE : section;
+    },
+
+    guardSearchCallback(callback: (...args: any[]) => any, context: SearchContext) {
+        let guarded = searchCallbacks.get(callback);
+        if (!guarded) {
+            const windowKey = context.vencordSearchId?.split(":")[0];
+            guarded = (...args: any[]) => {
+                const doc = windowKey ? PopoutWindowStore.getWindow(windowKey)?.document : document;
+                if (doc?.hasFocus()) return callback(...args);
+            };
+            searchCallbacks.set(callback, guarded);
+        }
+        return guarded;
+    },
 
     renderCloseButton() {
         return <PopoutCloseButton />;
