@@ -12,6 +12,8 @@ import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { DefaultExtractAndLoadChunksRegex, extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
+import { captureQuickSwitcher, openQuickSwitcher } from "./quickSwitcher";
+
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
 
 const settings = definePluginSettings({
@@ -34,8 +36,53 @@ const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
 const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
 const Icons = findByPropsLazy("XSmallIcon");
 const WindowContext = mapMangledModuleLazy(["windowDispatch", "getLastFocusedWindowId"], {
-    Context: filters.byProps("Provider", "Consumer")
+    Context: filters.byProps("Provider", "Consumer"),
+    getFocused: filters.byCode("getFocusedWindowId", "getLastFocusedWindowId")
 }, true);
+const ModalState = mapMangledModuleLazy(/doesTopModalAllowNavigation:function\(\)\{/, {
+    store: filters.byProps("getState", "setState", "subscribe")
+}, true);
+let modalContextKeys: string[] = [];
+let modalEventWindow: Window | null = null;
+let removeMainModalEvents: (() => void) | undefined;
+const popoutNavigation = new Map<string, (channelId: string) => void>();
+
+function listenForModalEvents(doc: Document) {
+    const recordWindow = () => { modalEventWindow = doc.defaultView; };
+    const events = ["pointerdown", "keydown", "focusin", "click"];
+    for (const event of events) doc.addEventListener(event, recordWindow, true);
+    return () => {
+        for (const event of events) doc.removeEventListener(event, recordWindow, true);
+        if (modalEventWindow === doc.defaultView) modalEventWindow = null;
+    };
+}
+
+interface DiscordWindowContext {
+    appContext: string;
+    renderWindow: Window;
+}
+
+function modalContextForWindow(context: DiscordWindowContext | null | undefined) {
+    const name = context?.renderWindow.name;
+    if (name?.startsWith("VENCORD_CHANNEL_POPOUT_")) return name;
+    return context?.appContext === AppContexts.POPOUT ? "popout" : modalContextKeys[0] ?? "default";
+}
+
+function modalContextForEventWindow() {
+    if (!modalEventWindow || modalEventWindow.closed) return null;
+    return modalEventWindow.name.startsWith("VENCORD_CHANNEL_POPOUT_") ? modalEventWindow.name : modalContextKeys[0] ?? "default";
+}
+
+function releaseModalContext(windowKey: string) {
+    const state = ModalState.store.getState();
+    const modals = state[windowKey] ?? [];
+    const next = { ...state };
+    delete next[windowKey];
+    ModalState.store.setState(next, true);
+    const index = modalContextKeys.indexOf(windowKey);
+    if (index !== -1) modalContextKeys.splice(index, 1);
+    for (const modal of modals) modal.onCloseCallback?.();
+}
 const AppContexts = findByPropsLazy("APP", "POPOUT");
 const GlobalKeybinds = mapMangledModuleLazy(["getBindsFor(...): No bind for", "prefillCurrentChannel:"], {
     bindings: filters.byProps("QUICKSWITCHER_SHOW", "FOCUS_SEARCH", "TOGGLE_HOTKEYS")
@@ -73,6 +120,14 @@ function getPopoutKeybinds(windowKey: string) {
     return Object.entries(GlobalKeybinds.bindings as Record<string, GlobalKeybind>)
         .filter(([, binding]) => binding.comboKeysBindGlobal && binding.action)
         .map(([name, binding]) => {
+            if (name === "QUICKSWITCHER_SHOW") return {
+                ...binding,
+                action: () => {
+                    const navigate = popoutNavigation.get(windowKey);
+                    if (navigate) openQuickSwitcher(windowKey, navigate);
+                    return false;
+                }
+            };
             const labels = headerActions[name];
             if (!labels) return binding;
             return {
@@ -277,8 +332,17 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
     useStyledWindow(windowKey);
     useSearchShortcut(windowKey);
     const shellRef = React.useRef<PopoutShell | null>(null);
+    React.useEffect(() => {
+        const doc = PopoutWindowStore.getWindow(windowKey)?.document;
+        if (doc) return listenForModalEvents(doc);
+    }, [windowKey]);
     useGlobalShortcuts(windowKey, shellRef);
+    React.useEffect(() => () => releaseModalContext(windowKey), [windowKey]);
     const [channelId, setChannelId] = React.useState(target.channelId);
+    React.useEffect(() => {
+        popoutNavigation.set(windowKey, setChannelId);
+        return () => { popoutNavigation.delete(windowKey); };
+    }, [windowKey]);
     const PopoutContext = getPopoutContext();
     const { channel, title } = useStateFromStores([ChannelStore, GuildStore, UserStore], () => {
         const channel = ChannelStore.getChannel(channelId);
@@ -305,15 +369,15 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
                 if (!target.withSidebar || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
                 const href = (e.target as Element).closest("a[href]")?.getAttribute("href");
                 const next = href && parseTarget(href);
-                if (!next || next.guildId !== target.guildId) return;
+                if (!next || next.guildId !== channel?.guild_id) return;
                 e.preventDefault();
                 e.stopPropagation();
                 setChannelId(next.channelId);
             }}
             style={{ display: "flex", width: "100%", height: "100%", overflow: "hidden" }}
         >
-            {target.withSidebar && target.guildId && (
-                <ServerSidebar guildId={target.guildId} channelId={channelId} />
+            {target.withSidebar && channel?.guild_id && (
+                <ServerSidebar guildId={channel.guild_id} channelId={channelId} />
             )}
             <div data-vencord-channel-view style={{ position: "relative", display: "flex", flex: "1 1 auto", flexDirection: "column", minWidth: 0, height: "100%" }}>
                 <PopoutContext.Provider value={windowKey}>
@@ -371,6 +435,10 @@ async function openPopout(target: PopoutTarget) {
         console.error("[InternalLinkPopout] Failed to load popout modules", e);
         return;
     }
+
+    const modalState = ModalState.store.getState();
+    if (!modalContextKeys.includes(key)) modalContextKeys.push(key);
+    if (!modalState[key]) ModalState.store.setState({ [key]: [] });
 
     PopoutActions.open(key, windowKey => (
         <PopoutContent windowKey={windowKey} target={target} />
@@ -482,7 +550,114 @@ export default definePlugin({
             match: /(new \i\.\i\()(\i)(,\i,\i\))/,
             replace: "$1$self.getSearchRequestId($2)$3"
         }
+    }, {
+        find: /doesTopModalAllowNavigation:function\(\)\{/,
+        replacement: [{
+            match: /(\i)=\[(\i\.\i),"popout"\]/,
+            replace: "$1=$self.trackModalContexts([$2,\"popout\"])"
+        }, {
+            match: /function (\i)\(\)\{let (\i)=\(0,\i\.\i\)\(\);return null!=\2\?\i\(\2\):\i\.\i\}/,
+            replace: "function $1(){return $self.getFocusedModalContextKey()}"
+        }, {
+            match: /function (\i)\((\i)\)\{for\(let \i of \i\)\{let \i=\2\[\i\];if\(null!=\i&&\i\.length>0\)return!0\}return!1\}/,
+            replace: "function $1($2){return $self.hasActiveModal($2)}"
+        }, {
+            match: /(function \i\(\i,\i\)\{let \i=arguments.length>2&&void 0!==arguments\[2\]\?arguments\[2\]:)\i\.\i,/,
+            replace: "$1$self.getFocusedModalContextKey(),"
+        }, {
+            match: /function\((\i)\)\{let\{default:\i,popout:\i\}=\i\(\);return[\s\S]{0,120}?\}/,
+            replace: "function($1){return $self.useIsTopModal($1)}"
+        }, {
+            match: /function\(\)\{return \i\(\i\(\)\)\}/,
+            replace: "function(){return $self.useHasModal()}"
+        }, {
+            match: /function\((\i),(\i)\)\{return \i\(\i\(\),\1,\2\)\}/,
+            replace: "function($1,$2){return $self.useIsModalOpen($1,$2)}"
+        }]
+    }, {
+        find: "releaseCover=null",
+        replacement: [{
+            match: /function (\i)\(\)\{return\(0,\i\.\i\)\(\(0,\i\.\i\)\(\)\)\}/,
+            replace: "function $1(){return $self.useModalContextKey()}"
+        }, {
+            match: /(function \i\(\)\{let (\i)=\i\.current;)(?=null!=\2&&null!=\2\.onCloseRequest)/,
+            replace: "$1if(!$self.isActiveModal($2))return;"
+        }]
+    }, {
+        find: /hasSubscribers\(\i\.\i\.POPOUT_CLOSE_AFTER_MODALS\)/,
+        replacement: {
+            match: /\i\._\.hasSubscribers\(\i\.\i\.MODAL_CLOSE\)/,
+            replace: "$self.hasActiveModal()"
+        }
+    }, {
+        find: '"QUICK_SWITCHER_MODAL_KEY"',
+        replacement: [{
+            match: /(return\(0,\i\.jsx\)\((\i),\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
+            replace: "$1;$self.captureQuickSwitcher($2);"
+        }, {
+            match: /close\(\)\{(?=\(0,\i\.\i\)\(\)\}search\()/,
+            replace: "close(){if(this.props.vencordController)return this.props.vencordController.close();"
+        }, {
+            match: /search\((\i)\)\{this\.setState\(\{query:\1\}\),/,
+            replace: "search($1){this.setState({query:$1});if(this.props.vencordController)return this.props.vencordController.search($1);"
+        }, {
+            match: /(focusResult=(\i)=>\{this\.state\.mouseFocusDisabled\|\|)(\(0,\i\.\i\)\(this\.props\.results\.indexOf\(\2\)\))(\})/,
+            replace: "$1(this.props.vencordController?this.props.vencordController.selectIndex(this.props.results.indexOf($2)):$3)$4"
+        }, {
+            match: /(selectResult=(\i)=>\{)/,
+            replace: "$1if(this.props.vencordController)return this.props.vencordController.pick($2);"
+        }, {
+            match: /onDismiss:(\i\.\i),onSelectIndex:(\i\.\i)/,
+            replace: "onDismiss:this.props.vencordController?.close??$1,onSelectIndex:this.props.vencordController?.selectIndex??$2"
+        }, {
+            match: /(onPick:\((\i),\i\)=>\{)/,
+            replace: "$1if(this.props.vencordController)return this.props.vencordController.pick($2);"
+        }, {
+            match: /(handleResultFocus=(\i)=>\{let\{node:(\i)\}=\2;)/,
+            replace: "$1if($3?.ownerDocument!==this.rootRef.current?.ownerDocument)return;"
+        }, {
+            match: /handleGlobalPaste=(\i)=>\{let\{event:(\i)\}=\1,/,
+            replace: "handleGlobalPaste=$1=>{let{event:$2}=$1;if($2.target?.ownerDocument!==this.inputRef.current?.ownerDocument)return;let "
+        }]
     }],
+
+    captureQuickSwitcher,
+
+    trackModalContexts(keys: string[]) {
+        modalContextKeys = keys;
+        return keys;
+    },
+
+    getFocusedModalContextKey() {
+        return modalContextForEventWindow() ?? modalContextForWindow(WindowContext.getFocused());
+    },
+
+    useModalContextKey() {
+        return modalContextForWindow(React.useContext(WindowContext.Context) as DiscordWindowContext);
+    },
+
+    useIsTopModal(modalKey: string) {
+        const key = this.useModalContextKey();
+        return ModalState.store((state: Record<string, { key: string; }[]>) => state[key]?.at(-1)?.key === modalKey);
+    },
+
+    useHasModal() {
+        const key = this.useModalContextKey();
+        return ModalState.store((state: Record<string, unknown[]>) => (state[key]?.length ?? 0) > 0);
+    },
+
+    useIsModalOpen(modalKey: string, contextKey?: string) {
+        const key = this.useModalContextKey();
+        return ModalState.store((state: Record<string, { key: string; }[]>) => state[contextKey ?? key]?.some(modal => modal.key === modalKey) ?? false);
+    },
+
+    hasActiveModal(state = ModalState.store.getState()) {
+        return (state[this.getFocusedModalContextKey()]?.length ?? 0) > 0;
+    },
+
+    isActiveModal(modal: unknown) {
+        return ModalState.store.getState()[this.getFocusedModalContextKey()]?.includes(modal) ?? false;
+    },
 
     getSearchRequestId(id: string) {
         return this.isPopoutSearchId(id) ? id.slice(id.lastIndexOf(":") + 1) : id;
@@ -555,6 +730,7 @@ export default definePlugin({
 
     start() {
         void Native.setEnabled(true);
+        removeMainModalEvents = listenForModalEvents(document);
         document.addEventListener("auxclick", onClick, true);
         document.addEventListener("click", onClick, true);
         document.addEventListener("mousedown", onMouseDown, true);
@@ -562,6 +738,7 @@ export default definePlugin({
 
     stop() {
         void Native.setEnabled(false);
+        removeMainModalEvents?.();
         document.removeEventListener("auxclick", onClick, true);
         document.removeEventListener("click", onClick, true);
         document.removeEventListener("mousedown", onMouseDown, true);
