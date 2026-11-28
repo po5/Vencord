@@ -588,6 +588,12 @@ export default definePlugin({
             replace: "$self.hasActiveModal()"
         }
     }, {
+        find: /let \i="Media Viewer Modal"/,
+        replacement: {
+            match: /(let\{location:\i,contextKey:\i,onClose:\i,\.\.\.\i\}=)(\i)/,
+            replace: "$1$self.scopeMediaModal($2)"
+        }
+    }, {
         find: '"QUICK_SWITCHER_MODAL_KEY"',
         replacement: [{
             match: /(return\(0,\i\.jsx\)\()(\i)(,\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
@@ -637,6 +643,11 @@ export default definePlugin({
 
     isActiveModal(modal: unknown) {
         return ModalState.store.getState()[this.getFocusedModalContextKey()]?.includes(modal) ?? false;
+    },
+
+    scopeMediaModal<T extends { contextKey?: string; }>(options: T): T {
+        const key = modalContextForEventWindow();
+        return key?.startsWith("VENCORD_CHANNEL_POPOUT_") ? { ...options, contextKey: key } : options;
     },
 
     getSearchRequestId(id: string) {
