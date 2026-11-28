@@ -499,11 +499,8 @@ export default definePlugin({
             match: /(providedChannel:(\i)[\s\S]{0,250}?=>)(\i\.\i\.getChannelId\(\))/,
             replace: "$1($2?.id??$3)"
         }, {
-            match: /(\{section:\i,channelSidebarState:\i\}=\(0,\i\.cf\)\()\[(\i\.\i)\]/,
-            replace: "$1$self.getSearchStores($2)"
-        }, {
-            match: /(\{section:\i,channelSidebarState:\i\}=)(\(0,\i\.cf\)\([\s\S]{0,450}?\}\),\[\i,\i\]\))/,
-            replace: "$1$self.usePopoutSection($2)"
+            match: /(\{section:\i,channelSidebarState:\i\}=)\(0,\i\.cf\)(?=\()/,
+            replace: "$1$self.useChannelSection"
         }, {
             match: /(\i)=(\i===\i\.\i\.MEMBERS);return(?=[\s\S]{0,500}?MEMBER_LIST_TOGGLED)/,
             replace: "[$1,vencordToggleMembers]=$self.useMemberList($2);return"
@@ -595,9 +592,6 @@ export default definePlugin({
         replacement: [{
             match: /(return\(0,\i\.jsx\)\()(\i)(,\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
             replace: "$1$self.captureQuickSwitcher($2)$3;$self.captureQuickSwitcher($2);"
-        }, {
-            match: /(handleResultFocus=(\i)=>\{let\{node:(\i)\}=\2;)/,
-            replace: "$1if($3?.ownerDocument!==this.rootRef.current?.ownerDocument)return;"
         }]
     }],
 
@@ -663,10 +657,6 @@ export default definePlugin({
         return id.startsWith("VENCORD_CHANNEL_POPOUT_");
     },
 
-    getSearchStores(store: unknown) {
-        return [store, SearchMessageStore];
-    },
-
     getSearchSection(windowKey: string | undefined, section: string) {
         if (!windowKey) return section;
         const id = searchIds.get(windowKey);
@@ -684,8 +674,13 @@ export default definePlugin({
         }] as const;
     },
 
-    usePopoutSection<T extends { section: string; }>(state: T): T {
+    useChannelSection<T extends { section: string; }>(
+        stores: Parameters<typeof useStateFromStores>[0],
+        selector: () => T,
+        dependencies?: unknown[]
+    ): T {
         const windowKey = React.useContext(getPopoutContext());
+        const state = useStateFromStores([...stores, SearchMessageStore], selector, dependencies);
         const [open] = this.useMemberList(false);
         if (!windowKey) return state;
         const section = open ? Sections.MEMBERS : state.section === Sections.MEMBERS ? Sections.NONE : state.section;

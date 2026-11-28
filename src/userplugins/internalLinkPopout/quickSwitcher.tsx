@@ -48,6 +48,11 @@ interface QuickView extends React.Component<QuickProps, { query: string; mouseFo
     handleContextMenu(event: React.KeyboardEvent): void;
     handleGlobalPaste(payload: { event: ClipboardEvent; }): void;
     renderResults(): React.ReactElement<Record<string, unknown>>;
+    renderTutorial(): React.ReactElement<Record<string, unknown>> | null;
+}
+
+interface TutorialView extends React.Component<Record<string, unknown>> {
+    handleResultFocus(payload: { node?: Node | null; }): void;
 }
 
 type QuickComponent = new (props: QuickProps) => QuickView;
@@ -74,7 +79,7 @@ export function captureQuickSwitcher(component: QuickComponent, onMouse: (event:
             construct(target, args) {
                 const view = Reflect.construct(target, args) as QuickView;
                 const controller = view.props.vencordController;
-                const methods = ["search", "close", "focusResult", "selectResult", "handleKeyDown", "handleContextMenu", "handleGlobalPaste", "renderResults", "getRowId"] as const;
+                const methods = ["search", "close", "focusResult", "selectResult", "handleKeyDown", "handleContextMenu", "handleGlobalPaste", "renderResults", "renderTutorial", "getRowId"] as const;
                 const missing = methods.filter(method => typeof view[method] !== "function");
                 if (missing.length) {
                     const error = new Error(`Quick Switcher component changed: missing ${missing.join(", ")}`);
@@ -123,6 +128,27 @@ export function captureQuickSwitcher(component: QuickComponent, onMouse: (event:
                         onMouseUpCapture: handleMouse,
                         onAuxClickCapture: handleMouse
                     });
+                };
+                const renderTutorial = view.renderTutorial;
+                const tutorials = new Map<React.ElementType, React.ElementType>();
+                view.renderTutorial = () => {
+                    const element = renderTutorial.call(view);
+                    if (!element || typeof element.type !== "function") return element;
+                    let scoped = tutorials.get(element.type);
+                    if (!scoped) {
+                        scoped = new Proxy(element.type as new (props: Record<string, unknown>) => TutorialView, {
+                            construct(target, args) {
+                                const tutorial = Reflect.construct(target, args) as TutorialView;
+                                const focus = tutorial.handleResultFocus;
+                                if (typeof focus === "function") tutorial.handleResultFocus = payload => {
+                                    if (payload.node?.ownerDocument === view.inputRef.current?.ownerDocument) focus(payload);
+                                };
+                                return tutorial;
+                            }
+                        });
+                        tutorials.set(element.type, scoped);
+                    }
+                    return React.createElement(scoped, { ...element.props, key: element.key });
                 };
                 return view;
             }
