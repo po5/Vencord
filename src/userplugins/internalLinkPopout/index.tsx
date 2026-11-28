@@ -7,10 +7,9 @@
 import { definePluginSettings } from "@api/Settings";
 import { getIntlMessageFromHash } from "@utils/discord";
 import { makeLazy } from "@utils/lazy";
-import { canonicalizeMatch } from "@utils/patches";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { DefaultExtractAndLoadChunksRegex, extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
-import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
+import { ChannelStore, ComponentDispatch, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
 import { captureQuickSwitcher, handleQuickSwitcherMouse, openQuickSwitcher } from "./quickSwitcher";
 
@@ -146,7 +145,6 @@ function getPopoutKeybinds(windowKey: string) {
 const SearchMessageStore = findByPropsLazy("hasSearchState", "getIsInitialFetchComplete");
 const Sections = findByPropsLazy("SEARCH", "MEMBERS", "NONE");
 const searchIds = new Map<string, string>();
-const searchCallbacks = new WeakMap<Function, Function>();
 const memberLists = new Map<string, boolean>();
 const memberListListeners = new Set<() => void>();
 const subscribeMemberList = (listener: () => void) => {
@@ -496,6 +494,7 @@ export default definePlugin({
     settings,
     patches: [{
         find: "providedChannel:",
+        group: true,
         replacement: [{
             match: /(providedChannel:(\i)[\s\S]{0,250}?=>)(\i\.\i\.getChannelId\(\))/,
             replace: "$1($2?.id??$3)"
@@ -536,20 +535,14 @@ export default definePlugin({
             match: /(\i\.\i\.setSelectedSearchContext\((\i)\)),\(\)=>\{(\i\.\i\.setSelectedSearchContext\(null\))\}/,
             replace: "!$self.isPopoutSearchId($2)&&$1,()=>{if(!$self.isPopoutSearchId($2))$3}"
         }, {
-            match: /(searchContext:(\i),isSearching:[\s\S]{0,14000}?)(\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.PERFORM_SEARCH,[\s\S]{0,1200}?\}\),\[[^\]]+\]\))/,
-            replace: (_match, prefix, context, effect) => prefix + effect.replace(
-                canonicalizeMatch(/((?:un)?subscribe\(\i\.jej\.(?:PERFORM_SEARCH|SET_SEARCH_QUERY|FOCUS_SEARCH),)(\i)(\))/g),
-                `$1$self.guardSearchCallback($2,${context})$3`
-            )
+            match: /\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.PERFORM_SEARCH,(\i)\),\i\._\.subscribe\(\i\.jej\.SET_SEARCH_QUERY,(\i)\),\i\._\.subscribe\(\i\.jej\.FOCUS_SEARCH,(\i)\),[\s\S]{0,400}?\}\),\[[^\]]+\]\)/,
+            replace: "$self.useSearchEvents({PERFORM_SEARCH:$1,SET_SEARCH_QUERY:$2,FOCUS_SEARCH:$3})"
         }]
     }, {
         find: /prevSearchRequestAnalyticsId:\i!==\i\.props\.searchRequestAnalyticsId/,
         replacement: {
-            match: /(\(\)=>\{\i\.\i\.cleanUpSearchState\((\i)\)\},\[\2\]\);)(\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.SEARCH_RESULTS_CLOSE,[\s\S]{0,400}?\}\),\[[^\]]+\]\))/,
-            replace: (_match, prefix, context, effect) => prefix + effect.replace(
-                canonicalizeMatch(/((?:un)?subscribe\(\i\.jej\.SEARCH_RESULTS_CLOSE,)(\i)(\))/g),
-                `$1$self.guardSearchCallback($2,${context})$3`
-            )
+            match: /\i\.useEffect\(\(\)=>\(\i\._\.subscribe\(\i\.jej\.SEARCH_RESULTS_CLOSE,(\i)\),[\s\S]{0,400}?\}\),\[[^\]]+\]\)/,
+            replace: "$self.useSearchEvents({SEARCH_RESULTS_CLOSE:$1})"
         }
     }, {
         find: /create\(\i\)\{let\{id:\i,searchType:\i,searchQuery:\i\}=\i;this.cancel\(\i\)/,
@@ -559,6 +552,7 @@ export default definePlugin({
         }
     }, {
         find: /doesTopModalAllowNavigation:function\(\)\{/,
+        group: true,
         replacement: [{
             match: /(\i)=\[(\i\.\i),"popout"\]/,
             replace: "$1=$self.trackModalContexts([$2,\"popout\"])"
@@ -599,39 +593,17 @@ export default definePlugin({
     }, {
         find: '"QUICK_SWITCHER_MODAL_KEY"',
         replacement: [{
-            match: /(onMouseMove:this\.handleMouseMove,)/,
-            replace: "$1onMouseDownCapture:e=>$self.handleQuickSwitcherMouse(e,this),onMouseUpCapture:e=>$self.handleQuickSwitcherMouse(e,this),onAuxClickCapture:e=>$self.handleQuickSwitcherMouse(e,this),"
-        }, {
-            match: /(return\(0,\i\.jsx\)\((\i),\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
-            replace: "$1;$self.captureQuickSwitcher($2);"
-        }, {
-            match: /close\(\)\{(?=\(0,\i\.\i\)\(\)\}search\()/,
-            replace: "close(){if(this.props.vencordController)return this.props.vencordController.close();"
-        }, {
-            match: /search\((\i)\)\{this\.setState\(\{query:\1\}\),/,
-            replace: "search($1){this.setState({query:$1});if(this.props.vencordController)return this.props.vencordController.search($1);"
-        }, {
-            match: /(focusResult=(\i)=>\{this\.state\.mouseFocusDisabled\|\|)(\(0,\i\.\i\)\(this\.props\.results\.indexOf\(\2\)\))(\})/,
-            replace: "$1(this.props.vencordController?this.props.vencordController.selectIndex(this.props.results.indexOf($2)):$3)$4"
-        }, {
-            match: /(selectResult=(\i)=>\{)/,
-            replace: "$1if(this.props.vencordController)return this.props.vencordController.pick($2);"
-        }, {
-            match: /onDismiss:(\i\.\i),onSelectIndex:(\i\.\i)/,
-            replace: "onDismiss:this.props.vencordController?.close??$1,onSelectIndex:this.props.vencordController?.selectIndex??$2"
-        }, {
-            match: /(onPick:\((\i),\i\)=>\{)/,
-            replace: "$1if(this.props.vencordController)return this.props.vencordController.pick($2);"
+            match: /(return\(0,\i\.jsx\)\()(\i)(,\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
+            replace: "$1$self.captureQuickSwitcher($2)$3;$self.captureQuickSwitcher($2);"
         }, {
             match: /(handleResultFocus=(\i)=>\{let\{node:(\i)\}=\2;)/,
             replace: "$1if($3?.ownerDocument!==this.rootRef.current?.ownerDocument)return;"
-        }, {
-            match: /handleGlobalPaste=(\i)=>\{let\{event:(\i)\}=\1,/,
-            replace: "handleGlobalPaste=$1=>{let{event:$2}=$1;if($2.target?.ownerDocument!==this.inputRef.current?.ownerDocument)return;let "
         }]
     }],
 
-    captureQuickSwitcher,
+    captureQuickSwitcher(component: Parameters<typeof captureQuickSwitcher>[0]) {
+        return captureQuickSwitcher(component, (event, menu) => this.handleQuickSwitcherMouse(event, menu));
+    },
 
     handleQuickSwitcherMouse(event: React.MouseEvent, menu: Parameters<typeof handleQuickSwitcherMouse>[1]) {
         if (settings.store.middleClick) handleQuickSwitcherMouse(event, menu, href => this.openLink(href));
@@ -720,17 +692,19 @@ export default definePlugin({
         return { ...state, section: this.getSearchSection(windowKey, section) };
     },
 
-    guardSearchCallback(callback: (...args: any[]) => any, context: SearchContext) {
-        let guarded = searchCallbacks.get(callback);
-        if (!guarded) {
-            const windowKey = context.vencordSearchId?.split(":")[0];
-            guarded = (...args: any[]) => {
-                const doc = windowKey ? PopoutWindowStore.getWindow(windowKey)?.document : document;
-                if (doc?.hasFocus()) return callback(...args);
-            };
-            searchCallbacks.set(callback, guarded);
-        }
-        return guarded;
+    useSearchEvents(events: Record<string, (...args: any[]) => any>) {
+        const windowKey = React.useContext(getPopoutContext());
+        React.useEffect(() => {
+            const subscriptions = Object.entries(events).map(([name, callback]) => {
+                const guarded = (...args: any[]) => {
+                    const doc = windowKey ? PopoutWindowStore.getWindow(windowKey)?.document : document;
+                    if (doc?.hasFocus()) return callback(...args);
+                };
+                ComponentDispatch.subscribe(name, guarded);
+                return () => ComponentDispatch.unsubscribe(name, guarded);
+            });
+            return () => subscriptions.forEach(unsubscribe => unsubscribe());
+        }, [windowKey, ...Object.values(events)]);
     },
 
     renderCloseButton() {

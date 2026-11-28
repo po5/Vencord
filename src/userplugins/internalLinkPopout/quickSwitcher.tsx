@@ -6,7 +6,7 @@
 
 import type { RenderModalProps } from "@vencord/discord-types";
 import ErrorBoundary from "@components/ErrorBoundary";
-import { filters, findByPropsLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
+import { filters, findByCodeLazy, findByPropsLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
 import { ChannelActionCreators, ChannelStore, GuildChannelStore, openModal, React, UserStore } from "@webpack/common";
 
 interface QuickResult {
@@ -30,14 +30,30 @@ interface QuickController {
     close(): void;
 }
 
-type QuickProps = QuickState & RenderModalProps & { vencordController: QuickController; };
+type QuickProps = QuickState & RenderModalProps & { vencordController?: QuickController; };
 interface SearchEngine {
     setResultTypes(types: string[] | null): void;
     setLimit(limit: number): void;
     search(query: string): void;
     destroy(): void;
 }
-let QuickSwitcher: React.ComponentType<QuickProps> | null = null;
+interface QuickView extends React.Component<QuickProps, { query: string; mouseFocusDisabled: boolean; }> {
+    inputRef: React.RefObject<HTMLInputElement | null>;
+    getRowId(index: number): string;
+    search(query: string): void;
+    close(): void;
+    focusResult(result: QuickResult): void;
+    selectResult(result: QuickResult): void;
+    handleKeyDown(event: React.KeyboardEvent): void;
+    handleContextMenu(event: React.KeyboardEvent): void;
+    handleGlobalPaste(payload: { event: ClipboardEvent; }): void;
+    renderResults(): React.ReactElement<Record<string, unknown>>;
+}
+
+type QuickComponent = new (props: QuickProps) => QuickView;
+let QuickSwitcher: QuickComponent | null = null;
+const adapters = new WeakMap<QuickComponent, QuickComponent>();
+const handleNavigation = findByCodeLazy("onAltEnter", "onSelectIndex");
 
 const QuickStore = findByPropsLazy("getResultTotals", "getChannelHistory", "isTabPicker");
 const PrivateChannels = findByPropsLazy("getPrivateChannelIds");
@@ -50,8 +66,71 @@ const QuickActions = mapMangledModuleLazy(/\.track\(\i\.\i\.QUICKSWITCHER_OPENED
     selectResult: filters.byCode("navigationReplace:!0", "getDMFromUserId")
 });
 
-export function captureQuickSwitcher(component: React.ComponentType<QuickProps>) {
-    QuickSwitcher = component;
+export function captureQuickSwitcher(component: QuickComponent, onMouse: (event: React.MouseEvent, menu: QuickView) => void) {
+    let adapted = adapters.get(component);
+    if (!adapted) {
+        // Adapt named component methods before React's first render, without rewriting their compiled bodies.
+        adapted = new Proxy(component, {
+            construct(target, args) {
+                const view = Reflect.construct(target, args) as QuickView;
+                const controller = view.props.vencordController;
+                const methods = ["search", "close", "focusResult", "selectResult", "handleKeyDown", "handleContextMenu", "handleGlobalPaste", "renderResults", "getRowId"] as const;
+                const missing = methods.filter(method => typeof view[method] !== "function");
+                if (missing.length) {
+                    const error = new Error(`Quick Switcher component changed: missing ${missing.join(", ")}`);
+                    if (controller) throw error;
+                    console.error("[InternalLinkPopout] Could not adapt Quick Switcher", error);
+                    return view;
+                }
+                if (controller) {
+                    view.search = query => {
+                        view.setState({ query });
+                        controller.search(query);
+                    };
+                    view.close = controller.close;
+                    view.focusResult = result => {
+                        if (!view.state.mouseFocusDisabled) controller.selectIndex(view.props.results.indexOf(result));
+                    };
+                    view.selectResult = result => {
+                        void controller.pick(result).catch(error => console.error("[InternalLinkPopout] Failed to select Quick Switcher result", error));
+                    };
+                    view.handleKeyDown = event => {
+                        if (!view.state.mouseFocusDisabled) view.setState({ mouseFocusDisabled: true });
+                        handleNavigation(event, {
+                            query: view.state.query,
+                            results: view.props.results,
+                            selectedIndex: view.props.selectedIndex,
+                            onSearch: view.search,
+                            onDismiss: controller.close,
+                            onSelectIndex: controller.selectIndex,
+                            onAltEnter: view.handleContextMenu,
+                            onPick: view.selectResult
+                        });
+                    };
+                    // The popout shell already owns its keyboard bindings; native temporary bindings affect every window.
+                    view.componentDidMount = undefined;
+                    view.componentWillUnmount = undefined;
+                }
+                const paste = view.handleGlobalPaste;
+                view.handleGlobalPaste = payload => {
+                    if ((payload.event.target as Node | null)?.ownerDocument === view.inputRef.current?.ownerDocument) paste(payload);
+                };
+                const renderResults = view.renderResults;
+                view.renderResults = () => {
+                    const handleMouse = (event: React.MouseEvent) => onMouse(event, view);
+                    return React.cloneElement(renderResults.call(view), {
+                        onMouseDownCapture: handleMouse,
+                        onMouseUpCapture: handleMouse,
+                        onAuxClickCapture: handleMouse
+                    });
+                };
+                return view;
+            }
+        });
+        adapters.set(component, adapted);
+    }
+    QuickSwitcher = adapted;
+    return adapted;
 }
 
 async function resolveChannelId(result: QuickResult) {
