@@ -54,6 +54,40 @@ export function captureQuickSwitcher(component: React.ComponentType<QuickProps>)
     QuickSwitcher = component;
 }
 
+async function resolveChannelId(result: QuickResult) {
+    if (result.type === "USER") {
+        return ChannelStore.getDMFromUserId(result.record.id)
+            ?? ChannelActionCreators.openPrivateChannel({ recipientIds: [result.record.id], location: "Quickswitcher", navigateToChannel: false });
+    }
+    if (result.type === "GUILD") return GuildChannelStore.getDefaultChannel(result.record.id)?.id;
+    if (ChannelStore.getChannel(result.record.id)) return result.record.id;
+    if (result.type === "LINK") return result.record.path?.match(/^\/channels\/(?:@me|\d+)\/(\d+)/)?.[1];
+}
+
+export function handleQuickSwitcherMouse(
+    event: React.MouseEvent,
+    menu: { props: { results: QuickResult[]; }; getRowId(index: number): string; },
+    openLink: (href: string) => Promise<void> | void
+) {
+    if (event.button !== 1) return;
+    const row = (event.target as Element).closest('[id^="quick-switcher-"]');
+    const result = menu.props.results.find((_, index) => menu.getRowId(index) === row?.id);
+    if (!result || !["USER", "GUILD", "TEXT_CHANNEL", "VOICE_CHANNEL", "GROUP_DM", "LINK"].includes(result.type)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.type !== "auxclick") return;
+    void (async () => {
+        if (result.type === "GUILD") {
+            await openLink(`${location.origin}/channels/${result.record.id}`);
+        } else {
+            const channelId = await resolveChannelId(result);
+            if (!channelId) return;
+            const channel = ChannelStore.getChannel(channelId);
+            await openLink(`${location.origin}/channels/${channel?.guild_id ?? "@me"}/${channelId}`);
+        }
+    })().catch(error => console.error("[InternalLinkPopout] Failed to open Quick Switcher result", error));
+}
+
 function initialState(): QuickState {
     const ids = new Set<string>([...QuickStore.getChannelHistory(), ...PrivateChannels.getPrivateChannelIds()]);
     const results: QuickResult[] = [];
@@ -115,22 +149,13 @@ function LocalQuickSwitcher({ navigate, ...modalProps }: RenderModalProps & { na
             setState(s => ({ ...s, selectedIndex }));
         },
         async pick(result) {
-            let channelId: string | undefined;
-            const linkedChannelId = result.type === "LINK" ? result.record.path?.match(/^\/channels\/(?:@me|\d+)\/(\d+)/)?.[1] : undefined;
-            if (result.type === "USER") {
-                channelId = ChannelStore.getDMFromUserId(result.record.id)
-                    ?? await ChannelActionCreators.openPrivateChannel({ recipientIds: [result.record.id], location: "Quickswitcher", navigateToChannel: false });
-            } else if (result.type === "GUILD") {
-                channelId = GuildChannelStore.getDefaultChannel(result.record.id)?.id;
-            } else if (ChannelStore.getChannel(result.record.id)) {
-                channelId = result.record.id;
+            const channelId = await resolveChannelId(result);
+            if (channelId) {
                 if (result.type === "VOICE_CHANNEL") VoiceActions.selectVoiceChannel(channelId);
-            } else if (linkedChannelId) {
-                channelId = linkedChannelId;
+                navigate(channelId);
             } else {
                 QuickActions.selectResult(result);
             }
-            if (channelId) navigate(channelId);
             modalProps.onClose();
         },
         close: modalProps.onClose

@@ -12,7 +12,7 @@ import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { DefaultExtractAndLoadChunksRegex, extractAndLoadChunksLazy, filters, findByPropsLazy, findComponentByCodeLazy, findModuleId, mapMangledModuleLazy, wreq } from "@webpack";
 import { ChannelStore, GuildChannelStore, GuildStore, PopoutActions, PopoutWindowStore, React, useStateFromStores, UserStore } from "@webpack/common";
 
-import { captureQuickSwitcher, openQuickSwitcher } from "./quickSwitcher";
+import { captureQuickSwitcher, handleQuickSwitcherMouse, openQuickSwitcher } from "./quickSwitcher";
 
 const Native = VencordNative.pluginHelpers.InternalLinkPopout as PluginNative<typeof import("./native")>;
 
@@ -33,6 +33,7 @@ const PopoutWindow = findComponentByCodeLazy("Missing guestWindow reference");
 const ChannelView = findComponentByCodeLazy("providedChannel:", "hideThreadCallUI");
 const GuildSidebar = findComponentByCodeLazy("favorite-guild-header-context");
 const ChannelSectionActions = findByPropsLazy("toggleMembersSection");
+const MessageManager = findByPropsLazy("fetchMessages", "loadSelectedChannelIfNecessary");
 const HeaderBar = findByPropsLazy("Icon", "ChannelIcon", "Title");
 const Icons = findByPropsLazy("XSmallIcon");
 const WindowContext = mapMangledModuleLazy(["windowDispatch", "getLastFocusedWindowId"], {
@@ -354,6 +355,12 @@ function PopoutContent({ windowKey, target }: { windowKey: string; target: Popou
         return { channel, title: guild ? `#${name} | ${guild.name}` : name };
     }, [channelId]);
 
+    React.useEffect(() => {
+        if (!channel) return;
+        void Promise.resolve(MessageManager.fetchMessages({ guildId: channel.guild_id, channelId: channel.id }))
+            .catch(error => console.error("[InternalLinkPopout] Failed to load channel messages", error));
+    }, [channel?.id, channel?.guild_id]);
+
     const Shell = PopoutWindow.$$vencordGetWrappedComponent();
     const keybinds = React.useMemo(() => getPopoutKeybinds(windowKey), [windowKey]);
 
@@ -592,6 +599,9 @@ export default definePlugin({
     }, {
         find: '"QUICK_SWITCHER_MODAL_KEY"',
         replacement: [{
+            match: /(onMouseMove:this\.handleMouseMove,)/,
+            replace: "$1onMouseDownCapture:e=>$self.handleQuickSwitcherMouse(e,this),onMouseUpCapture:e=>$self.handleQuickSwitcherMouse(e,this),onAuxClickCapture:e=>$self.handleQuickSwitcherMouse(e,this),"
+        }, {
             match: /(return\(0,\i\.jsx\)\((\i),\{\.\.\.\i,\.\.\.\i\}\)\})(?=let \i="QUICK_SWITCHER_MODAL_KEY")/,
             replace: "$1;$self.captureQuickSwitcher($2);"
         }, {
@@ -622,6 +632,10 @@ export default definePlugin({
     }],
 
     captureQuickSwitcher,
+
+    handleQuickSwitcherMouse(event: React.MouseEvent, menu: Parameters<typeof handleQuickSwitcherMouse>[1]) {
+        if (settings.store.middleClick) handleQuickSwitcherMouse(event, menu, href => this.openLink(href));
+    },
 
     trackModalContexts(keys: string[]) {
         modalContextKeys = keys;
